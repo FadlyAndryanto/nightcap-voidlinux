@@ -1,0 +1,116 @@
+name: Build & Release Nightcap (Void Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream tag, branch, or commit (defaults to latest release tag)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build and release XBPS (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Clone upstream and build XBPS package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -n "${INPUT_REF:-}" ]]; then
+            target_ref="$INPUT_REF"
+          else
+            target_ref="$(gh api repos/CoderDayton/nightcap/releases/latest --jq .tag_name)"
+          fi
+
+          git clone --recurse-submodules --shallow-submodules \
+            https://github.com/CoderDayton/nightcap.git src
+          git -C src checkout "$target_ref"
+
+          if [[ "$target_ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            version="${target_ref#v}"
+            release_tag="$target_ref"
+            prerelease=false
+          else
+            version="$(cd src && ./scripts/package_version.sh --nightly)"
+            release_tag="nightly"
+            prerelease=true
+          fi
+
+          {
+            echo "TARGET_REF=$target_ref"
+            echo "RELEASE_TAG=$release_tag"
+            echo "IS_PRERELEASE=$prerelease"
+          } >>"$GITHUB_ENV"
+
+          docker run --rm \
+            --volume "$PWD/src:/workspace" \
+            --workdir /workspace \
+            --env NIGHTCAP_VERSION="$version" \
+            ghcr.io/void-linux/void-glibc:latest sh -euc '
+              xbps-install -Syu xbps
+              xbps-install -Syu
+              xbps-install -y \
+                bash base-devel cmake ninja git pkg-config lld \
+                SDL3-devel SDL3_ttf-devel libcurl-devel openssl-devel \
+                json-c++ libyaml-devel elfutils-devel minizip-devel \
+                capstone-devel gtk4-devel libadwaita-devel libsecret-devel \
+                libwebkitgtk60-devel libutf8proc-devel fontconfig-devel \
+                libglvnd-devel Vulkan-Headers vulkan-loader-devel \
+                libplacebo-devel ffmpeg6-devel libpng-devel zlib-devel
+
+              cmake -S . -B /tmp/build-void -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX=/usr \
+                -DCMAKE_INSTALL_LIBDIR=lib \
+                -DMOCKTAIL_DEFAULT_COMPATIBILITY_MANIFEST=/usr/share/mocktail/metadata/roblox_compatibility.json \
+                -DMOCKTAIL_DEFAULT_SIGNING_TRUST_MANIFEST=/usr/share/mocktail/metadata/roblox_signing_certificates.json \
+                -DBUILD_TESTING=OFF
+              cmake --build /tmp/build-void --parallel 4
+
+              DESTDIR=/tmp/pkgdir cmake --install /tmp/build-void
+              install -Dm644 LICENSE /tmp/pkgdir/usr/share/licenses/nightcap/LICENSE
+
+              mkdir -p dist/void
+              cd dist/void
+              xbps-create \
+                -A x86_64 \
+                -n "nightcap-${NIGHTCAP_VERSION}_1" \
+                -s "Android x86-64 Roblox compatibility runtime for Linux" \
+                -l "Apache-2.0" \
+                -H "https://github.com/CoderDayton/nightcap" \
+                -m "Fadly <FadlyAndryanto@users.noreply.github.com>" \
+                -P "mocktail-${NIGHTCAP_VERSION}_1" \
+                -C "mocktail>=0" \
+                -D "SDL3>=3.4 SDL3_ttf>=0 libcurl>=0 libssl3>=0 libcrypto3>=0 libyaml>=0 libelf>=0 minizip>=0 capstone>=0 gtk4>=0 libadwaita>=1.6 libsecret>=0 libwebkitgtk60>=0 libutf8proc>=0 fontconfig>=0 libglvnd>=0 vulkan-loader>=0 libplacebo>=0 ffmpeg6>=0 libpng>=0 zlib>=0" \
+                /tmp/pkgdir
+              xbps-rindex -a nightcap-*.x86_64.xbps
+            '
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            flags=(
+              --repo "$GITHUB_REPOSITORY"
+              --title "Nightcap $RELEASE_TAG"
+              --notes "Void Linux (glibc x86_64) XBPS package built from \`CoderDayton/nightcap@$TARGET_REF\`."
+            )
+            [[ "$IS_PRERELEASE" == true ]] && flags+=(--prerelease)
+            gh release create "$RELEASE_TAG" "${flags[@]}"
+          fi
+          gh release upload "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            src/dist/void/nightcap-*.x86_64.xbps \
+            src/dist/void/x86_64-repodata \
+            --clobber
